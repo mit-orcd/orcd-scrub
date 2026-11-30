@@ -175,6 +175,7 @@ orcd-scrub status                 # all pools, incl. "next start" (timer slot of
 orcd-scrub plan data1             # would it run now, and which window
 orcd-scrub run --force data1      # run now regardless of schedule (foreground)
 orcd-scrub kick data1             # same, via orcd-scrub@data1.service (resumes our paused scrub now)
+orcd-scrub kick --skip-next data1 # run now INSTEAD of next month's cycle (e.g. Nov 30: next run Jan 1)
 orcd-scrub run --dry-run data1
 orcd-scrub reset-limit data1      # forget learned window size
 orcd-scrub init data1 --baseline "2026-09-01 00:00" --reinit

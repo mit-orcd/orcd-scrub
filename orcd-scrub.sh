@@ -38,8 +38,9 @@
 #   orcd-scrub run    [--force] [--dry-run] POOL   timer entry point (decides if due)
 #   orcd-scrub plan   POOL                         show what `run` would do now
 #   orcd-scrub status [POOL...]                    show state (all pools if none)
-#   orcd-scrub kick   POOL                         start orcd-scrub@POOL.service now as a
-#                                                  forced run (resumes a paused scrub of ours)
+#   orcd-scrub kick   [--skip-next] POOL           start orcd-scrub@POOL.service now as a
+#                                                  forced run (resumes a paused scrub of ours);
+#                                                  --skip-next: it replaces next month's cycle
 #   orcd-scrub reattach POOL                       apply changed settings to the RUNNING scrub
 #                                                  without pausing it (restarts only the monitor)
 #   orcd-scrub init   POOL [--baseline "YYYY-MM-DD[ HH:MM]"] [--start-now] [--reinit]
@@ -64,7 +65,7 @@
 set -uo pipefail
 
 PROG=orcd-scrub
-VERSION=1.3.1
+VERSION=1.3.2
 
 # ----------------------------------------------------------------- defaults
 CONF_FILE=${ORCD_SCRUB_CONF:-/etc/orcd-scrub.conf}
@@ -313,7 +314,7 @@ decide() {
         WHY="behind cycle end; next catch-up in $(hdur $(( CONTINUE_INTERVAL - INTERVAL_SLACK - since )))"
         return 1
     fi
-    if [[ $month != "${S[LAST_CYCLE_MONTH]}" ]] && (( day >= MONTHLY_DAY )); then
+    if [[ $month > "${S[LAST_CYCLE_MONTH]}" ]] && (( day >= MONTHLY_DAY )); then
         WHY="new monthly cycle $month"; return 0
     fi
     WHY="caught up; next cycle on day $MONTHLY_DAY of next month"
@@ -383,10 +384,10 @@ next_start() {
         fi
         if [[ -z $due ]]; then
             month=$(date -d "@$t" +%Y-%m); day=$(date -d "@$t" +%-d)
-            if [[ $month != "${S[LAST_CYCLE_MONTH]}" ]] && (( day < MONTHLY_DAY )); then
+            if [[ $month > "${S[LAST_CYCLE_MONTH]}" ]]; then
                 due=$(date -d "$month-$(printf %02d "$MONTHLY_DAY")" +%s)
             else
-                due=$(date -d "$month-01 + 1 month + $(( MONTHLY_DAY - 1 )) days" +%s)
+                due=$(date -d "${S[LAST_CYCLE_MONTH]}-01 + 1 month + $(( MONTHLY_DAY - 1 )) days" +%s)
             fi
             NEXT_WHAT="new monthly cycle"
         fi
@@ -767,9 +768,12 @@ cmd_run() {
             ;;
         *)
             compute_window
-            [[ $WHY == "new monthly cycle"* ]] && S[LAST_CYCLE_MONTH]=$(date -d "@$t0" +%Y-%m)
+            # never moves back: a month set ahead (kick --skip-next) is kept
+            local m0; m0=$(date -d "@$t0" +%Y-%m)
+            [[ $WHY == "new monthly cycle"* && $m0 > "${S[LAST_CYCLE_MONTH]}" ]] && S[LAST_CYCLE_MONTH]=$m0
             if (( ! WIN_LIMITED )); then
-                S[CYCLE_END]=$WIN_E; S[LAST_CYCLE_MONTH]=$(date -d "@$t0" +%Y-%m)
+                S[CYCLE_END]=$WIN_E
+                [[ $m0 > "${S[LAST_CYCLE_MONTH]}" ]] && S[LAST_CYCLE_MONTH]=$m0
             elif [[ $WHY == "new monthly cycle"* ]]; then
                 S[CYCLE_END]=$(floor_min "$t0")
             fi
@@ -837,11 +841,23 @@ EOF
 }
 
 cmd_kick() {
-    POOL=${1:?kick: pool required}
+    local skip=0
+    while (( $# )); do
+        case $1 in
+            --skip-next) skip=1; shift ;;
+            *) POOL=$1; shift ;;
+        esac
+    done
+    [[ -n ${POOL:-} ]] || die "kick: pool required"
     state_load || die "no state for $POOL"
     mkdir -p "$STATE_DIR"
     exec 9>"$STATE_DIR/$POOL.lock"
     flock -n 9 || die "a run is active on $POOL - stop it first: systemctl stop orcd-scrub@$POOL"
+    if (( skip )); then
+        local nm; nm=$(date -d "$(date -d "@$(now)" +%Y-%m)-01 + 1 month" +%Y-%m)
+        S[LAST_CYCLE_MONTH]=$nm; state_save
+        log "this run counts as the $nm cycle; next monthly cycle: day $MONTHLY_DAY of the month after $nm"
+    fi
     printf 'force %s kick\n' "$(now)" > "$(deferred_file "$POOL")"
     flock -u 9; exec 9>&-
     if [[ -n ${ORCD_TEST_CLOCK:-} ]] || ! command -v systemctl >/dev/null; then
