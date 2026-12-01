@@ -65,7 +65,7 @@
 set -uo pipefail
 
 PROG=orcd-scrub
-VERSION=1.3.2
+VERSION=1.3.3
 
 # ----------------------------------------------------------------- defaults
 CONF_FILE=${ORCD_SCRUB_CONF:-/etc/orcd-scrub.conf}
@@ -109,6 +109,12 @@ nap() {
     else
         sleep "$1"
     fi
+}
+
+# true while a `run` of $POOL holds its lock (the monitor is alive)
+run_active() {
+    [[ -e $STATE_DIR/$POOL.lock ]] || return 1
+    ! flock -n "$STATE_DIR/$POOL.lock" true 2>/dev/null
 }
 
 log()  { echo "[$PROG${POOL:+ $POOL}] $*"; logger -t "$PROG" -- "${POOL:-}: $*" 2>/dev/null || true; }
@@ -359,6 +365,13 @@ next_start() {
     local t since due="" month day
     t=$(now); since=$(( t - ${S[LAST_RUN_START]} )); NEXT_AT=0; NEXT_WHAT=""
     timer_slot
+    if run_active; then
+        scan_parse
+        NEXT_WHAT="running now (orcd-scrub@$POOL.service)"
+        [[ $SCAN_STATE == finished && ${S[RUN_STATE]} == running ]] \
+            && NEXT_WHAT+=" - scrub finished, result is recorded at the next poll (<= $(hdur "$POLL_INTERVAL"))"
+        return
+    fi
     FORCE=0
     if decide 2>/dev/null; then
         case $WHY in
@@ -610,7 +623,7 @@ SEG_T0=0    # start of the current zpool scrub within this session
 on_term() { TERMINATED=1; }
 
 monitor() {  # $1 = session start epoch
-    local t0=$1 t el keep_going=0; SEG_T0=$1
+    local t0=$1 t el keep_going=0 step=30; SEG_T0=$1
     trap on_term TERM INT
     while :; do
         if (( TERMINATED )); then
@@ -666,8 +679,11 @@ monitor() {  # $1 = session start epoch
                 return 1
             fi
         fi
-        nap "$POLL_INTERVAL" &
+        # short first polls so small windows are recorded within a minute or two
+        (( step > POLL_INTERVAL )) && step=$POLL_INTERVAL
+        nap "$step" &
         wait $! 2>/dev/null || true
+        (( step < POLL_INTERVAL )) && step=$(( step * 2 ))
     done
 }
 
