@@ -18,3 +18,5 @@ orcd-scrub:
     max-runtime: 4d
     check-after: 2d
     # on-too-slow: auto
+    # scrub-tune: "no"            # leave the ZFS scrub parameters alone during a run
+    # scrub-tunables: "zfs_scan_vdev_limit=67108864 zfs_vdev_scrub_max_active=8"

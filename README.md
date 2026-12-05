@@ -22,6 +22,7 @@ The key value is the **watermark**: everything written before it has been scrubb
 | A cut window needs about as long as the window it was cut from (same start) | halving can't help, typically because `-S` predates the pool's date→txg history so every such window is a full-pool scrub. A cut-down window is restarted as `start..now`; the window is then **finished incrementally**: run to `MAX_RUNTIME`, `zpool scrub -p`, resume on the next catch-up (`ON_TOO_SLOW=auto`) |
 | Pool busy with resilver / foreign scrub | skip, try next day |
 | **Another pool on the same server is scrubbing/resilvering** (`SERIALIZE_POOLS=yes`) | run is **deferred**; when the other pool's run ends it starts `orcd-scrub@<deferred>.service` (oldest first). A deferred `--force` run stays forced |
+| A scrub of ours starts, resumes or is re-attached (`SCRUB_TUNE=yes`) | the ZFS module parameters in `SCRUB_TUNABLES` are set to their fast values; when the run ends, whichever way, the values found before are put back. See [ZFS parameters during a run](#zfs-parameters-during-a-run) |
 
 The halved size is remembered (`WINDOW_LIMIT`), so later cycles start with a window known
 to fit instead of wasting another 12 h. It is doubled when measured throughput shows that
@@ -136,7 +137,9 @@ Re-running the installer on a node that already has orcd-scrub is an upgrade:
   `init` is a no-op for pools that already have state. Before anything is touched, the state, history,
   config and systemd drop-in are backed up to `/var/lib/orcd-scrub/backup/<timestamp>.tgz` (the last 20 are kept).
 - `/etc/orcd-scrub.conf` is kept (values from `orcd-scrub set` survive), and new defaults go to `.conf.new`.
-  Settings that are missing from the old config fall back to the built-in defaults, which match 1.2.0 behaviour.
+  Settings that are missing from the old config fall back to the built-in defaults, which match 1.2.0 behaviour,
+  with one exception: from 1.4.0 the ZFS parameters are set during a run (`SCRUB_TUNE=yes`). To keep the
+  old behaviour, run `orcd-scrub set scrub-tune no`.
 - The binary is replaced atomically, and the previous one is kept as `orcd-scrub.prev`. A running
   `orcd-scrub@<pool>.service` is **not** restarted: its scrub continues under the old code, and the new
   version takes over at the next run (or re-attaches to the running scrub after a reboot).
@@ -167,6 +170,67 @@ cycle month are cleared, and a paused or orphaned scrub of ours is cancelled. Th
 so the next run is due immediately and scrubs `[watermark − 1 day, now]` under the new limits.
 If a run is active, it refuses; stop the run first with `systemctl stop orcd-scrub@<pool>`.
 
+## ZFS parameters during a run
+
+A window scrub should finish within its session. A full scrub (`zpool scrub <pool>`, started by hand or
+by another timer) runs for days and is better tuned to stay out of the users' way. Both use the same
+host-wide module parameters in `/sys/module/zfs/parameters`, so orcd-scrub switches them:
+
+- Before a scrub of ours starts, resumes or is re-attached, every parameter in `SCRUB_TUNABLES` is set.
+  The values found before are saved in `/var/lib/orcd-scrub/.tunables`.
+- When the run ends, the saved values are put back. This covers every end: finished, cut and halved,
+  paused at `MAX_RUNTIME`, `systemctl stop` or reboot (scrub paused), scrub cancelled or replaced by a
+  resilver, and a scrub that failed to start.
+- The host's normal values, for example the ones in `/etc/modprobe.d/zfs.conf`, are therefore what a
+  full scrub gets. orcd-scrub never changes parameters for a scrub it did not start.
+
+The defaults:
+
+| Parameter | During a run | OpenZFS default | Effect |
+|---|---|---|---|
+| `zfs_scan_vdev_limit` | 134217728 (128 MiB) | 16 MiB | scrub I/O in flight per disk; more keeps the disks busy with sequential scrub reads |
+| `zfs_vdev_scrub_max_active` | 8 | 3 | concurrent scrub I/Os per disk while the disk has no user I/O |
+| `zfs_vdev_scrub_min_active` | 1 | 1 | concurrent scrub I/Os per disk while users are active |
+| `zfs_vdev_nia_credit` | 5 | 5 | scrub I/Os a disk may be sent while user I/O on it is still outstanding |
+| `zfs_vdev_nia_delay` | 5 | 5 | user-idle completions before a disk counts as idle and scrub goes to `max_active` |
+| `zfs_scrub_min_time_ms` | 1000 | 1000 | minimum scrub time per transaction group |
+
+The first two are the values `zfs-pool-setup.sh --tune` uses. The last four are OpenZFS defaults; they
+are listed so that a host where they were changed to slow scrubs down is reset for the run. A parameter
+that this OpenZFS version does not have is skipped.
+
+```bash
+orcd-scrub tunables                 # now / during a run / put back to, and whether a run has them set
+orcd-scrub tunables --restore       # put the saved values back now; a running scrub continues at normal speed
+orcd-scrub set scrub-tune no        # leave the ZFS parameters alone from the next run on
+orcd-scrub set scrub-tunables "zfs_scan_vdev_limit=67108864 zfs_vdev_scrub_max_active=8"
+orcd-scrub plan data1               # shows what a run would change
+```
+
+Details:
+
+- **User impact.** With 128 MiB per disk, one transaction group can wait for up to 128 MiB × data disks
+  of scrub reads per raidz vdev. On hstor006-n1 (raidz3, 13 wide, heavy NFS reads) this showed as
+  `txg_sync` blocked in `dsl_scan_sync` for minutes and stalled writes. If window scrubs do that, lower
+  `zfs_scan_vdev_limit` in `SCRUB_TUNABLES` (16777216 is the OpenZFS default), or run
+  `orcd-scrub tunables --restore` for the scrub in progress.
+- **Faster under user load.** While users are active a disk gets `zfs_vdev_scrub_min_active` scrub I/Os
+  at a time. Raising it to 2 or 3 in `SCRUB_TUNABLES` speeds the scrub up on a busy pool and costs user
+  latency. It is not a default for that reason.
+- **Several pools.** The parameters apply to the whole host. With `SERIALIZE_POOLS=no` they stay set
+  until the last run ends. A full scrub of another pool that runs at the same time gets the fast values
+  for as long as our run lasts.
+- **A first window that is a full scrub** (see the caveats: `-S` before the pool's date→txg history)
+  runs with the fast values in every session too. Use `scrub-tune no` for that pool's host if it
+  should be gentle instead.
+- **Killed monitor** (`kill -9`, `orcd-scrub reattach`). The scrub keeps running and the parameters
+  stay set. The values saved at the first start are kept, and the run that re-attaches puts them back
+  at the end. If the scrub is gone by then, the pool's next timer run puts them back.
+- **Reboot.** The module loads its parameters again, so values saved before the reboot are dropped,
+  not put back.
+- **Changed by hand during a run.** A parameter that no longer has the value orcd-scrub set is left
+  alone at the end, with a warning in the log.
+
 ## Operate
 
 ```bash
@@ -178,6 +242,7 @@ orcd-scrub kick data1             # same, via orcd-scrub@data1.service (resumes 
 orcd-scrub kick --skip-next data1 # run now INSTEAD of next month's cycle (e.g. Nov 30: next run Jan 1)
 orcd-scrub run --dry-run data1
 orcd-scrub reset-limit data1      # forget learned window size
+orcd-scrub tunables               # ZFS parameters: now, during a run, put back to
 orcd-scrub init data1 --baseline "2026-09-01 00:00" --reinit
 journalctl -u orcd-scrub@data1 -t orcd-scrub
 ```
@@ -239,6 +304,7 @@ SIM_CONF="CONTINUE_INTERVAL=86400" tests/sim.sh 5000 130   # daily catch-ups
 MOCK_FEATURE_SINCE=2026-10-20 MOCK_POOL_CREATED=2026-04-01 \
   SIM_CONF="MAX_RUNTIME=172800 CHECK_AFTER=86400" tests/sim.sh 1211 100   # data2: pre-2.4 dates = full scrub
 SIM_SCRIPT=/path/to/old/orcd-scrub.sh tests/sim.sh 1800 130  # compare with another version
+tests/tunables.sh [-v]   # ZFS parameters are set for a run and put back at every kind of end
 ```
 
 The simulator needs GNU `date`, `sed`, `find` and `flock`. On macOS, install them with

@@ -33,6 +33,10 @@
 #     pool's run ends it starts the deferred pool's service (oldest first).
 #   * Below MIN_WINDOW the window is not halved any more: the scrub is allowed to
 #     run to MAX_RUNTIME, then PAUSED and resumed on the next catch-up run.
+#   * A window scrub has to be fast, a full scrub may be tuned to stay out of the
+#     users' way. While a scrub of ours runs, the ZFS module parameters listed in
+#     SCRUB_TUNABLES are set (SCRUB_TUNE=yes); the values found before are put
+#     back at every end of the run: finished, cut, paused, stopped, failed.
 #
 # Usage
 #   orcd-scrub run    [--force] [--dry-run] POOL   timer entry point (decides if due)
@@ -46,11 +50,16 @@
 #   orcd-scrub init   POOL [--baseline "YYYY-MM-DD[ HH:MM]"] [--start-now] [--reinit]
 #   orcd-scrub reset-limit POOL                    forget the learned window size
 #                                                  (and re-trust zpool's ETA)
+#   orcd-scrub tunables [--restore]                show the ZFS parameters set during a run (now /
+#                                                  during a run / put back to); --restore puts the
+#                                                  values from before the run back now - a running
+#                                                  scrub of ours continues, at normal speed
 #   orcd-scrub config                              show effective settings
 #   orcd-scrub set [--no-reset] [--start] [--pool P]... KEY VALUE [KEY VALUE...]
 #        KEY: max-runtime | check-after   (also: poll-interval overlap min-window
 #             catchup-interval continue-interval lag-alert monthly-day
-#             on-too-slow auto|halve|pause   eta-cut auto|yes|no)
+#             on-too-slow auto|halve|pause   eta-cut auto|yes|no   scrub-tune yes|no
+#             scrub-tunables "name=number ...")
 #        VALUE: 90m, 12h, 2d or seconds (max-runtime up to 30d)
 #        Writes /etc/orcd-scrub.conf. Changing max-runtime or check-after also
 #        resets the run info of all (or the given) pools - last result, learned
@@ -65,7 +74,7 @@
 set -uo pipefail
 
 PROG=orcd-scrub
-VERSION=1.3.3
+VERSION=1.4.0
 
 # ----------------------------------------------------------------- defaults
 CONF_FILE=${ORCD_SCRUB_CONF:-/etc/orcd-scrub.conf}
@@ -93,6 +102,12 @@ ETA_CUT=auto                   # early cut on zpool ETA: auto (until ETA proves 
 ON_TOO_SLOW=auto               # halve: stop + halve | pause: keep window, finish over several sessions
                                # auto: halve, but pause when the last cut showed work does not shrink
 LAG_ALERT=$((62*86400))        # alert when the watermark is older than this (0 = off)
+SCRUB_TUNE=yes                 # set SCRUB_TUNABLES while a scrub of ours runs, put the old values back after
+# name=value pairs, applied in this order and put back in reverse order. The first
+# two make the scrub faster (the values zfs-pool-setup.sh --tune uses); the rest
+# are OpenZFS defaults, listed so a host tuned to slow scrubs down is reset too.
+SCRUB_TUNABLES="zfs_scan_vdev_limit=134217728 zfs_vdev_scrub_max_active=8 zfs_vdev_scrub_min_active=1 zfs_vdev_nia_credit=5 zfs_vdev_nia_delay=5 zfs_scrub_min_time_ms=1000"
+ZFS_PARAM_DIR=${ORCD_ZFS_PARAM_DIR:-/sys/module/zfs/parameters}
 
 # shellcheck source=/dev/null
 [[ -r $CONF_FILE ]] && . "$CONF_FILE"
@@ -267,6 +282,196 @@ kick_deferred() {
     else
         warn "could not start orcd-scrub@$p.service - the daily timer will retry"
     fi
+}
+
+# ------------------------------------------- ZFS parameters during our runs
+#   $STATE_DIR/.tunables      "name value-before value-we-set" lines, plus
+#                             BOOT=<boot id> and SINCE=<epoch>
+#   $STATE_DIR/<pool>.tuned   this pool's scrub is using the parameters
+# Module parameters are host-wide, so they are put back only when the last pool
+# using them ends. Values saved before a reboot are dropped: the module loaded
+# its parameters from modprobe.d again, there is nothing of ours left to undo.
+boot_id()     { cat "${ORCD_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}" 2>/dev/null || echo unknown; }
+tune_file()   { echo "$STATE_DIR/.tunables"; }
+tune_marker() { echo "$STATE_DIR/${1:-$POOL}.tuned"; }
+tune_on()     { [[ $SCRUB_TUNE == yes && -n ${SCRUB_TUNABLES// /} && -d $ZFS_PARAM_DIR ]]; }
+tune_lock()   { exec 7>"$STATE_DIR/.tune.lock"; flock -w 60 7 || warn "could not get the parameter lock - continuing without it"; }
+tune_unlock() { flock -u 7 2>/dev/null; exec 7>&-; }
+tune_saved_ok() {   # saved values exist and belong to this boot
+    local f; f=$(tune_file)
+    [[ -r $f && $(sed -n 's/^BOOT=//p' "$f") == "$(boot_id)" ]]
+}
+# Pools whose scrub of ours uses the parameters right now. A marker left behind
+# by a killed run counts only while that run still exists: its monitor is alive,
+# or its scrub runs on unmonitored (the next timer run re-attaches to it).
+tune_holders() {
+    local m p
+    for m in "$STATE_DIR"/*.tuned; do
+        [[ -e $m ]] || continue
+        p=$(basename "$m" .tuned)
+        if [[ -e $STATE_DIR/$p.lock ]] && ! flock -n "$STATE_DIR/$p.lock" true 2>/dev/null; then
+            echo "$p"
+        elif grep -q '^RUN_STATE=running' "$STATE_DIR/$p.state" 2>/dev/null \
+             && [[ $(scan_parse "$p"; echo "$SCAN_STATE") == scrubbing ]]; then
+            echo "$p"
+        fi
+    done
+    return 0
+}
+
+# "name value" for every entry of SCRUB_TUNABLES this OpenZFS version has
+tune_list() {
+    local kv name want
+    for kv in $SCRUB_TUNABLES; do
+        name=${kv%%=*}; want=${kv#*=}
+        if [[ $kv != *=* || ! $name =~ ^[a-z0-9_]+$ || ! $want =~ ^[0-9]+$ ]]; then
+            warn "SCRUB_TUNABLES: ignoring '$kv' (expected name=number)"; continue
+        fi
+        [[ -e $ZFS_PARAM_DIR/$name ]] && echo "$name $want"
+    done
+    return 0
+}
+
+# One line: what a run starting now would change
+tune_plan() {
+    if ! tune_on; then
+        if [[ $SCRUB_TUNE != yes ]]; then echo "not managed (SCRUB_TUNE=$SCRUB_TUNE)"
+        else echo "not managed ($ZFS_PARAM_DIR not present)"; fi
+        return 0
+    fi
+    local name want cur o=""
+    while read -r name want; do
+        [[ -n $name ]] || continue
+        cur=$(<"$ZFS_PARAM_DIR/$name")
+        [[ $cur == "$want" ]] || o+="${o:+, }$name $cur->$want"
+    done < <(tune_list 2>/dev/null)
+    echo "${o:-already at the values for a run}"
+}
+
+# Before our scrub starts, resumes or is re-attached
+tune_apply() {
+    tune_on || return 0
+    local f name want cur chg=()
+    f=$(tune_file); mkdir -p "$STATE_DIR"
+    tune_lock
+    if [[ -e $f ]] && ! tune_saved_ok; then
+        log "dropping ZFS parameter values saved before the last reboot"
+        rm -f "$f" "$STATE_DIR"/*.tuned
+    fi
+    [[ -e $f ]] || printf '# %s: ZFS parameters changed for a scrub of ours: name, value before, value set\nBOOT=%s\nSINCE=%s\n' \
+        "$PROG" "$(boot_id)" "$(now)" > "$f"
+    : > "$(tune_marker)"    # before the first change: a kill from here on still leads to a put-back
+    while read -r name want; do
+        [[ -n $name ]] || continue
+        cur=$(<"$ZFS_PARAM_DIR/$name")
+        # "name before set": the value before is the first one seen - a second
+        # pool or a re-attached run must not save our own value as the old one
+        grep -q "^$name " "$f" || echo "$name $cur $cur" >> "$f"
+        [[ $cur == "$want" ]] && continue
+        if echo "$want" 2>/dev/null > "$ZFS_PARAM_DIR/$name"; then
+            # record what the kernel reports now, in case it rounded the value
+            sed -i -E "s/^$name ([0-9]+) .*/$name \\1 $(<"$ZFS_PARAM_DIR/$name")/" "$f"
+            chg+=("$name=$want (was $cur)")
+        else warn "could not set $name=$want (stays $cur)"; fi
+    done < <(tune_list)
+    tune_unlock
+    if (( ${#chg[@]} )); then log "ZFS parameters set for this run: ${chg[*]}"
+    else log "ZFS parameters are already at the values for a run"; fi
+}
+
+# Caller holds the lock. Puts the saved values back (reverse order) and removes the file.
+tune_put_back() {
+    local f lines=() i name orig ours cur back=()
+    f=$(tune_file)
+    [[ -e $f ]] || return 0
+    if ! tune_saved_ok; then
+        log "saved ZFS parameter values are from before the last reboot - nothing to put back"
+        rm -f "$f"; return 0
+    fi
+    mapfile -t lines < <(grep -E '^[a-z0-9_]+ [0-9]+ [0-9]+$' "$f")
+    for (( i = ${#lines[@]} - 1; i >= 0; i-- )); do
+        read -r name orig ours <<<"${lines[$i]}"
+        [[ -e $ZFS_PARAM_DIR/$name ]] || continue
+        cur=$(<"$ZFS_PARAM_DIR/$name")
+        [[ $cur == "$orig" ]] && continue
+        if [[ $cur != "$ours" ]]; then
+            # not the value we set: somebody changed it during the run, and meant it
+            warn "$name is $cur, not the $ours set for the run - changed by hand meanwhile, left alone (was $orig before the run)"
+        elif echo "$orig" 2>/dev/null > "$ZFS_PARAM_DIR/$name"; then back+=("$name=$orig (was $cur)")
+        else warn "could not put $name back to $orig (stays $cur)"; fi
+    done
+    rm -f "$f"
+    if (( ${#back[@]} )); then log "ZFS parameters put back: ${back[*]}"
+    else log "ZFS parameters are at the values found before the run - nothing to put back"; fi
+}
+
+# At every end of a run. Does nothing unless this pool's run applied the parameters.
+tune_restore() {
+    [[ -n ${POOL:-} && -e $(tune_marker) ]] || return 0
+    [[ ${DRY_RUN:-0} == 1 ]] && return 0
+    local others
+    tune_lock
+    others=$(tune_holders | grep -vxF "$POOL" | paste -sd' ' -)
+    if [[ -n $others ]]; then
+        rm -f "$(tune_marker)"
+        log "ZFS parameters stay set: still used by the scrub of $others"
+    else
+        # values first, markers last: a kill in between still leads to a put-back
+        tune_put_back
+        rm -f "$STATE_DIR"/*.tuned
+    fi
+    tune_unlock
+}
+
+# One line: are the parameters set for a run right now
+tune_status() {
+    local f h since
+    f=$(tune_file)
+    if [[ ! -e $f ]]; then
+        if [[ $SCRUB_TUNE != yes || ! -d $ZFS_PARAM_DIR ]]; then tune_plan
+        else echo "normal; a run would change: $(tune_plan)"; fi
+        return 0
+    fi
+    since=$(sed -n 's/^SINCE=//p' "$f")
+    [[ $since =~ ^[0-9]+$ ]] && since=" since $(hdate "$since")" || since=""
+    h=$(tune_holders | paste -sd' ' -)
+    if ! tune_saved_ok; then
+        echo "normal (values saved before the last reboot are dropped at the next run)"
+    elif [[ -n $h ]]; then
+        echo "set for the run of $h$since; put back when it ends"
+    else
+        echo "still set$since by a run that was killed; put back at that pool's next timer run, or now: $PROG tunables --restore"
+    fi
+}
+
+cmd_tunables() {
+    local restore=0 kv name want cur saved f h
+    while (( $# )); do
+        case $1 in
+            --restore) restore=1; shift ;;
+            *) die "tunables: unknown argument '$1'" ;;
+        esac
+    done
+    POOL=""; f=$(tune_file)
+    if (( restore )); then
+        [[ -e $f ]] || { echo "no saved ZFS parameter values - nothing to put back"; return 0; }
+        h=$(tune_holders | paste -sd' ' -)
+        tune_lock
+        tune_put_back
+        rm -f "$STATE_DIR"/*.tuned
+        tune_unlock
+        [[ -z $h ]] || log "the scrub of $h keeps running with these values (while SCRUB_TUNE=yes a resume or re-attach sets the run values again)"
+        return 0
+    fi
+    echo "ZFS parameters while a scrub of ours runs: SCRUB_TUNE=$SCRUB_TUNE  ($ZFS_PARAM_DIR)"
+    printf '  %-28s %12s %14s %14s\n' parameter now "during a run" "put back to"
+    for kv in $SCRUB_TUNABLES; do
+        name=${kv%%=*}; want=${kv#*=}
+        cur="not present"; [[ -r $ZFS_PARAM_DIR/$name ]] && cur=$(<"$ZFS_PARAM_DIR/$name")
+        saved=-; tune_saved_ok && saved=$(awk -v n="$name" '$1 == n { print $2 }' "$f")
+        printf '  %-28s %12s %14s %14s\n' "$name" "$cur" "$want" "${saved:--}"
+    done
+    echo "  state: $(tune_status)"
 }
 
 # ---------------------------------------------------------------- decisions
@@ -741,6 +946,10 @@ cmd_run() {
     exec 9>"$STATE_DIR/$POOL.lock"
     flock -n 9 || die "another $PROG instance holds the lock for $POOL"
     state_load || die "no state for $POOL - run: $PROG init $POOL --baseline 'YYYY-MM-DD'"
+    # We hold the pool lock from here on, so no other run of this pool is using
+    # the ZFS parameters: whichever way this run ends (finished, cut, paused,
+    # stopped, error), put them back. Also clears what a killed run left behind.
+    trap tune_restore EXIT
 
     local dfile; dfile=$(deferred_file "$POOL")
     if [[ -r $dfile ]] && [[ $(cut -d' ' -f1 "$dfile") == force ]]; then
@@ -755,7 +964,7 @@ cmd_run() {
         log "our scrub of $(zdate "${S[ACTIVE_START]}")..$(zdate "${S[ACTIVE_END]}") finished unattended on $(hdate "$SCAN_END_EPOCH")"
         [[ ${DRY_RUN:-0} == 1 ]] && return 0
         on_success "${S[ACTIVE_SINCE]}" "$SCAN_END_EPOCH"
-        check_lag; kick_deferred; return 0
+        tune_restore; check_lag; kick_deferred; return 0
     fi
 
     # host-wide critical section: check other pools + start ours atomically, so
@@ -770,13 +979,15 @@ cmd_run() {
     fi
     [[ ${DRY_RUN:-0} == 1 ]] || rm -f "$dfile"
     local t0; t0=$(now)
+    # fast parameters first, so the scrub starts (or continues) with them
+    [[ ${DRY_RUN:-0} == 1 ]] || tune_apply
 
     case $WHY in
         adopt)
             log "re-attaching to running scrub of $(zdate "${S[ACTIVE_START]}")..$(zdate "${S[ACTIVE_END]}")"
             [[ ${DRY_RUN:-0} == 1 ]] && return 0
             local rc=0; monitor "${S[ACTIVE_SINCE]}" || rc=$?
-            check_lag; kick_deferred; return "$rc" ;;
+            tune_restore; check_lag; kick_deferred; return "$rc" ;;
         resume)
             log "resuming paused scrub of $(zdate "${S[ACTIVE_START]}")..$(zdate "${S[ACTIVE_END]}")"
             [[ ${DRY_RUN:-0} == 1 ]] && return 0
@@ -795,7 +1006,8 @@ cmd_run() {
             fi
             log "scrubbing window $(zdate "$WIN_S") .. $(zdate "$WIN_E") ($(hdur $(( WIN_E - WIN_S ))))$( (( WIN_LIMITED )) && echo ", capped by learned limit $(hdur "${S[WINDOW_LIMIT]}")")"
             if [[ ${DRY_RUN:-0} == 1 ]]; then
-                echo "  would run: $ZPOOL scrub -S '$(zdate "$WIN_S")' -E '$(zdate "$WIN_E")' $POOL"; return 0
+                echo "  would run: $ZPOOL scrub -S '$(zdate "$WIN_S")' -E '$(zdate "$WIN_E")' $POOL"
+                echo "  ZFS parameters for the run: $(tune_plan)"; return 0
             fi
             $ZPOOL scrub -S "$(zdate "$WIN_S")" -E "$(zdate "$WIN_E")" "$POOL" \
                 || { S[LAST_RESULT]=error; S[LAST_RUN_START]=$t0; S[LAST_RUN_END]=$(now); state_save
@@ -808,6 +1020,7 @@ cmd_run() {
     if [[ $WHY != adopt ]]; then flock -u 8; exec 8>&-; fi
     local rc=0
     monitor "$t0" || rc=$?
+    tune_restore
     check_lag
     kick_deferred
     return "$rc"
@@ -824,6 +1037,7 @@ cmd_plan() {
             compute_window
             echo "  window: $(zdate "$WIN_S") .. $(zdate "$WIN_E") ($(hdur $(( WIN_E - WIN_S ))))"
         fi
+        [[ $WHY == finished-unattended ]] || echo "  ZFS parameters for the run: $(tune_plan)"
     else
         echo "$POOL: not due ($WHY)"
         echo "  next start: $(next_start_line)"
@@ -849,6 +1063,7 @@ cmd_status() {
   last run       : $( (( ${S[LAST_RUN_START]} )) && echo "$(hdate "${S[LAST_RUN_START]}") -> $( (( ${S[LAST_RUN_END]} )) && hdate "${S[LAST_RUN_END]}" || echo '...')" || echo never)
   active window  : $( (( ${S[ACTIVE_START]} )) && echo "$(zdate "${S[ACTIVE_START]}") .. $(zdate "${S[ACTIVE_END]}")" || echo -)
   pool scan      : $SCAN_STATE ${SCAN_PCT:+($SCAN_PCT% done${SCAN_ETA:+, ETA $(hdur "$SCAN_ETA")})}
+  zfs parameters : $(tune_status)
   next start     : $(next_start_line)
 EOF
         local h; h=$(history_file)
@@ -1014,6 +1229,19 @@ cmd_set() {
                     eta-cut|ETA_CUT)
                         [[ $v =~ ^(auto|yes|no)$ ]] || die "eta-cut must be auto|yes|no"
                         NEW[ETA_CUT]=$v; continue ;;
+                    scrub-tune|SCRUB_TUNE)   # Salt renders a YAML yes/no as True/False
+                        case ${v,,} in
+                            yes|true|on|1)  v=yes ;;
+                            no|false|off|0) v=no ;;
+                            *) die "scrub-tune must be yes|no" ;;
+                        esac
+                        NEW[SCRUB_TUNE]=$v; continue ;;
+                    scrub-tunables|SCRUB_TUNABLES)
+                        local tk tks=(); read -r -a tks <<<"$v"
+                        for tk in "${tks[@]}"; do
+                            [[ $tk =~ ^[a-z0-9_]+=[0-9]+$ ]] || die "scrub-tunables: '$tk' is not name=number"
+                        done
+                        NEW[SCRUB_TUNABLES]="${tks[*]}"; continue ;;
                     *) die "set: unknown key '$k'" ;;
                 esac
                 secs=$(parse_dur "$v") || die "set: bad duration '$v' (use e.g. 90m, 12h, 2d)"
@@ -1057,7 +1285,8 @@ cmd_set() {
 
     for k in "${!NEW[@]}"; do
         case $k in
-            MONTHLY_DAY|ON_TOO_SLOW|ETA_CUT) conf_set "$k" "${NEW[$k]}" ;;
+            MONTHLY_DAY|ON_TOO_SLOW|ETA_CUT|SCRUB_TUNE) conf_set "$k" "${NEW[$k]}" ;;
+            SCRUB_TUNABLES) conf_set "$k" "\"${NEW[$k]}\"" ;;
             *) conf_set "$k" "$(dur_expr "${NEW[$k]}")" ;;
         esac
         printf -v "$k" '%s' "${NEW[$k]}"
@@ -1103,7 +1332,7 @@ cmd_config() {
         printf '%-19s %8s s  (%s)\n' "$k" "${!k}" "$(hdur "${!k}")"
     done
     for k in MONTHLY_DAY LEARN_LIMIT GROW_HEADROOM SHRINK_MAX_HALVINGS ETA_CUT ON_TOO_SLOW ADVANCE_ON_ERRORS \
-             SERIALIZE_POOLS DEFAULT_BASELINE MAILTO STATE_DIR; do
+             SERIALIZE_POOLS DEFAULT_BASELINE MAILTO STATE_DIR SCRUB_TUNE SCRUB_TUNABLES; do
         printf '%-19s %s\n' "$k" "${!k}"
     done
     [[ -r $DROPIN_DIR/10-timeout.conf ]] && grep -h '^TimeoutStartSec' "$DROPIN_DIR/10-timeout.conf" | sed 's/^/systemd unit      /'
@@ -1121,6 +1350,7 @@ case ${1:-} in
     kick)        shift; cmd_kick "$@" ;;
     reattach)    shift; cmd_reattach "$@" ;;
     set)         shift; cmd_set "$@" ;;
+    tunables)    shift; cmd_tunables "$@" ;;
     config)      cmd_config ;;
     sync-unit)   write_timeout_dropin ;;
     check-support) if supports_range; then echo yes; else echo no; exit 1; fi ;;
