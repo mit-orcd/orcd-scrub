@@ -50,6 +50,12 @@
 #   orcd-scrub init   POOL [--baseline "YYYY-MM-DD[ HH:MM]"] [--start-now] [--reinit]
 #   orcd-scrub reset-limit POOL                    forget the learned window size
 #                                                  (and re-trust zpool's ETA)
+#   orcd-scrub rebase POOL --from-full-scrub | --at "YYYY-MM-DD HH:MM" [--force] [--dry-run]
+#                                                  move the watermark to the START of the last
+#                                                  completed full scrub (zpool history -i) or to
+#                                                  the given time; drops the old window and any
+#                                                  paused scrub of ours; next run = next monthly
+#                                                  cycle. --force: allow moving it back
 #   orcd-scrub tunables [--restore]                show the ZFS parameters set during a run (now /
 #                                                  during a run / put back to); --restore puts the
 #                                                  values from before the run back now - a running
@@ -74,7 +80,7 @@
 set -uo pipefail
 
 PROG=orcd-scrub
-VERSION=1.4.0
+VERSION=1.5.0
 
 # ----------------------------------------------------------------- defaults
 CONF_FILE=${ORCD_SCRUB_CONF:-/etc/orcd-scrub.conf}
@@ -692,6 +698,8 @@ pct_bp() {  # "22.39" -> 2239 (basis points)
 cut_ref() {
     REF_START=${S[CUT_START]:-0} REF_WIN=${S[CUT_WIN]:-0} REF_PROJ=${S[CUT_PROJ]:-0}
     (( REF_PROJ > 0 )) && return 0
+    # -1: cleared by init/rebase; older "halved" history lines no longer apply
+    [[ $REF_START == -1 ]] && return 0
     local h line ws we note el eta bp; h=$(history_file)
     [[ -r $h ]] || return 0
     line=$(grep -E '^[^#].*\|halved\|' "$h" | tail -1)
@@ -909,6 +917,7 @@ cmd_init() {
         log "state exists (watermark $(zdate "${S[WATERMARK]}")); use --reinit to overwrite"; return 0
     fi
     state_load || true
+    clear_window_fields
     local wm=0
     if [[ -n $baseline ]]; then
         wm=$(date -d "$baseline" +%s) || die "bad --baseline '$baseline'"
@@ -1130,6 +1139,151 @@ cmd_reset_limit() {
     S[WINDOW_LIMIT]=0; S[ETA_TRUST]=yes; state_save; log "window limit cleared, zpool ETA trusted again"
 }
 
+# The window of the last run and the reference of the last cut. After init or
+# rebase they belong to a window that will not run again.
+clear_window_fields() {
+    S[ACTIVE_START]=0; S[ACTIVE_END]=0; S[ACTIVE_SINCE]=0; S[ACTIVE_ACC]=0
+    S[CUT_START]=-1; S[CUT_WIN]=0; S[CUT_PROJ]=0; S[NOSHRINK_START]=0
+}
+
+# Last completed full scrub of $POOL, from `zpool history -i`: a "scan setup
+# func=1" event whose command was `zpool scrub [-w] POOL` (no -S/-E/-C/-e),
+# then "scan done" before another scan was set up or the scan was cancelled.
+# Pause and resume log no setup event, so a resumed window scrub does not
+# count as full. Without internal events: the last scrub started by command
+# must be a plain one (not a resume) and `zpool status` must show it finished.
+# Sets FULL_START FULL_END FULL_ERR; FULL_WHY says why none was found.
+find_full_scrub() {
+    local out r fs fe err nsetup
+    FULL_START=0 FULL_END=0 FULL_ERR=0 FULL_WHY=""
+    out=$($ZPOOL history -i "$POOL" 2>&1) || { FULL_WHY="zpool history failed: ${out%%$'\n'*}"; return 1; }
+    r=$(awk -v pool="$POOL" '
+        function is_full(rest,   n, w, i) {
+            if (rest !~ /^zpool scrub( |$)/) return -1
+            n = split(rest, w, " "); if (w[n] != pool) return -1
+            for (i = 3; i < n; i++) if (w[i] ~ /^-[a-zA-Z]*[SECe]/) return 0
+            return 1
+        }
+        /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\.[0-9][0-9]:[0-9][0-9]:[0-9][0-9] / {
+            ts = substr($0, 1, 10) " " substr($0, 12, 8); rest = substr($0, 21)
+            sub(/ \[user [^]]*\]$/, "", rest)
+            if (rest ~ /^\[txg:[0-9]+\] /) {
+                ev = rest; sub(/^\[txg:[0-9]+\] /, "", ev)
+                if (ev ~ /^scan setup /) {
+                    nsetup++; setup = (ev ~ /func=1( |$)/) ? ts : ""; cur = ""; pend = 1; pdone = ""
+                } else if (ev ~ /^scan done/) {
+                    e = ev; if (e ~ /errors=/) { sub(/.*errors=/, "", e); sub(/[^0-9].*/, "", e) } else e = 0
+                    if (pend) { pdone = ts; perr = e }
+                    else if (cur == "full") { fs = setup0; fe = ts; err = e }
+                    cur = ""
+                } else if (ev ~ /^scan (cancel|abort)/) { cur = ""; pend = 0 }
+                next
+            }
+            f = is_full(rest)
+            if (pend) {
+                pend = 0; cur = "other"
+                if (setup != "" && f == 1) {
+                    cur = "full"; setup0 = setup
+                    if (pdone != "") { fs = setup0; fe = pdone; err = perr; cur = "" }
+                } else if (f == 0) cur = "range"
+            }
+            # command level, for histories without internal events
+            if (rest ~ /^zpool scrub -p( |$)/) paused = 1
+            else if (rest ~ /^zpool scrub -s( |$)/) { cstart = ""; paused = 0 }
+            else if (f == 1) { if (!paused) cstart = ts; paused = 0 }
+            else if (f == 0) { cstart = ""; paused = 0 }
+        }
+        END { printf "%s|%s|%s|%d|%s\n", fs, fe, (err == "" ? 0 : err), nsetup, cstart }' <<<"$out")
+    IFS='|' read -r fs fe err nsetup r <<<"$r"
+    if (( nsetup > 0 )); then
+        [[ -n $fs ]] || { FULL_WHY="no full scrub ran to completion"; return 1; }
+        FULL_START=$(date -d "$fs" +%s) FULL_END=$(date -d "$fe" +%s) FULL_ERR=${err:-0}
+        return 0
+    fi
+    [[ -n $r ]] || { FULL_WHY="no internal scan events, and the last scrub started was not a full one"; return 1; }
+    scan_parse
+    FULL_START=$(date -d "$r" +%s)
+    [[ $SCAN_STATE == finished ]] && (( SCAN_END_EPOCH >= FULL_START )) \
+        || { FULL_WHY="the full scrub of $(hdate "$FULL_START") has not completed (pool scan: $SCAN_STATE)"; return 1; }
+    FULL_END=$SCAN_END_EPOCH FULL_ERR=${SCAN_ERRORS:-0}
+}
+
+# Move the base (watermark) to the start of a completed full scrub, or to a
+# given time: everything older counts as scrubbed. The old window, the last
+# result and any paused scrub of ours are dropped; the next run is the next
+# monthly cycle. The learned window limit is kept (it describes the pool).
+cmd_rebase() {
+    local at="" from_full=0 force=0 t wm src cancel=0 cm month
+    while (( $# )); do
+        case $1 in
+            --at) at=${2:-}; [[ -n $at ]] || die "rebase: --at needs a time"; shift 2 ;;
+            --from-full-scrub) from_full=1; shift ;;
+            --force) force=1; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            -*) die "rebase: unknown option '$1'" ;;
+            *) POOL=$1; shift ;;
+        esac
+    done
+    [[ -n ${POOL:-} ]] || die "rebase: pool required"
+    (( from_full + ${#at} == 0 || (from_full && ${#at}) )) \
+        && die "rebase: give one of --from-full-scrub or --at 'YYYY-MM-DD HH:MM'"
+    $ZPOOL list -H -o name "$POOL" >/dev/null 2>&1 || die "pool $POOL not found"
+    state_load || die "no state for $POOL - use: $PROG init $POOL --baseline 'YYYY-MM-DD'"
+    exec 9>"$STATE_DIR/$POOL.lock"
+    flock -n 9 || die "a run is active on $POOL - stop it first: systemctl stop orcd-scrub@$POOL"
+    scan_parse
+    if [[ ${S[RUN_STATE]} == running && $SCAN_STATE == scrubbing ]]; then
+        die "our scrub of $(zdate "${S[ACTIVE_START]}")..$(zdate "${S[ACTIVE_END]}") is running unmonitored - let it finish ($PROG kick $POOL to re-attach) or cancel it: zpool scrub -s $POOL"
+    fi
+    case $SCAN_STATE in
+        scrubbing)   die "pool $POOL is scrubbing - wait until it is done: zpool wait -t scrub $POOL" ;;
+        resilvering) die "pool $POOL is resilvering - wait until it is done: zpool wait -t resilver $POOL" ;;
+        paused)
+            [[ ${S[RUN_STATE]} == paused ]] \
+                || die "pool $POOL has a paused scrub that is not ours - resume it (zpool scrub $POOL) or cancel it (zpool scrub -s $POOL) first"
+            cancel=1 ;;
+    esac
+    t=$(now)
+    if (( from_full )); then
+        find_full_scrub || die "no completed full scrub of $POOL found ($FULL_WHY) - use --at 'YYYY-MM-DD HH:MM' with the start time of the full scrub"
+        wm=$FULL_START
+        src="full scrub $(hdate "$FULL_START") -> $(hdate "$FULL_END") errors=$FULL_ERR"
+        if [[ $FULL_ERR != 0 ]]; then
+            [[ $ADVANCE_ON_ERRORS == yes ]] || die "that full scrub reported $FULL_ERR errors and ADVANCE_ON_ERRORS=no - check zpool status -v $POOL"
+            warn "that full scrub reported $FULL_ERR errors - check zpool status -v $POOL"
+        fi
+    else
+        wm=$(date -d "$at" +%s 2>/dev/null) || die "rebase: bad time '$at' (use 'YYYY-MM-DD HH:MM')"
+        src="--at $(zdate "$wm")"
+    fi
+    wm=$(floor_min "$wm")
+    (( wm <= t )) || die "rebase: $(zdate "$wm") is in the future"
+    if (( wm <= ${S[WATERMARK]} && ! force )); then
+        die "watermark $(zdate "${S[WATERMARK]}") is already at or after $(zdate "$wm") ($src) - nothing to gain; moving it back re-scrubs that data (--force to do it anyway)"
+    fi
+    month=$(date -d "@$t" +%Y-%m); cm=${S[LAST_CYCLE_MONTH]}
+    [[ $month > "$cm" ]] && cm=$month
+    if [[ ${DRY_RUN:-0} == 1 ]]; then
+        echo "$POOL: would rebase watermark $(zdate "${S[WATERMARK]}") -> $(zdate "$wm") ($src)"
+        (( cancel )) && echo "  would cancel our paused scrub of $(zdate "${S[ACTIVE_START]}")..$(zdate "${S[ACTIVE_END]}")"
+        echo "  last result ${S[LAST_RESULT]} -> rebased, cycle month -> $cm, old window cleared, learned limit kept"
+        return 0
+    fi
+    if (( cancel )); then
+        log "cancelling our paused scrub of $(zdate "${S[ACTIVE_START]}")..$(zdate "${S[ACTIVE_END]}") (rebase)"
+        $ZPOOL scrub -s "$POOL" || die "zpool scrub -s $POOL failed - state not changed"
+    fi
+    local old="watermark $(zdate "${S[WATERMARK]}"), ${S[LAST_RESULT]}/${S[RUN_STATE]}"
+    S[WATERMARK]=$wm; S[CYCLE_END]=$wm; S[LAST_CYCLE_MONTH]=$cm
+    S[RUN_STATE]=idle; S[LAST_RESULT]=rebased
+    clear_window_fields
+    state_save; rm -f "$(deferred_file "$POOL")"
+    hist_add rebased "$t" "$t" "$wm" "$wm" "$src; was $old"
+    flock -u 9; exec 9>&-
+    log "rebased: watermark -> $(zdate "$wm") ($src; was $old)"
+    echo "  next start: $(next_start_line)"
+}
+
 # ------------------------------------------------------------- config / set
 # "24h" "90m" "2d" "3600" "3600s" -> seconds
 parse_dur() {
@@ -1347,6 +1501,7 @@ case ${1:-} in
     status)      shift; cmd_status "$@" ;;
     init)        shift; cmd_init "$@" ;;
     reset-limit) shift; cmd_reset_limit "$@" ;;
+    rebase)      shift; cmd_rebase "$@" ;;
     kick)        shift; cmd_kick "$@" ;;
     reattach)    shift; cmd_reattach "$@" ;;
     set)         shift; cmd_set "$@" ;;

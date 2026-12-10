@@ -243,9 +243,30 @@ orcd-scrub kick --skip-next data1 # run now INSTEAD of next month's cycle (e.g. 
 orcd-scrub run --dry-run data1
 orcd-scrub reset-limit data1      # forget learned window size
 orcd-scrub tunables               # ZFS parameters: now, during a run, put back to
-orcd-scrub init data1 --baseline "2026-09-01 00:00" --reinit
+orcd-scrub init data1 --baseline "2026-09-01 00:00" --reinit   # also drops the old window, cut and learned-cut history
+orcd-scrub rebase data1 --from-full-scrub --dry-run            # see below
 journalctl -u orcd-scrub@data1 -t orcd-scrub
 ```
+
+### Rebase after a full scrub
+
+A full `zpool scrub <pool>` (run by hand or by a stock timer) covers everything up to its start, so the
+rolling window can start there:
+
+```bash
+orcd-scrub rebase data2 --from-full-scrub --dry-run   # prints the old and new watermark, changes nothing
+orcd-scrub rebase data2 --from-full-scrub
+orcd-scrub rebase data2 --at "2026-12-02 14:10"       # or an explicit time
+orcd-scrub status data2
+```
+
+`--from-full-scrub` takes the start of the last completed full scrub from `zpool history -i`. It skips
+cancelled scrubs and resumed or `-S/-E` scrubs. It refuses if that scrub found errors and `ADVANCE_ON_ERRORS=no`.
+Rebase sets the watermark and the cycle end to that time, and the cycle month to this month (or keeps a
+later one set with `kick --skip-next`), so the next run is the next monthly cycle. It also clears the old active window and cut, cancels a paused scrub of ours, and
+writes a `rebased` history line. The learned window limit is kept. It refuses while a run is active
+or the pool is scrubbing or resilvering, and it refuses a time in the future. Moving the watermark
+back needs `--force`.
 
 Set `MAILTO=` in `/etc/orcd-scrub.conf` for alerts on halving, pausing and scrub errors.
 
@@ -305,6 +326,7 @@ MOCK_FEATURE_SINCE=2026-10-20 MOCK_POOL_CREATED=2026-04-01 \
   SIM_CONF="MAX_RUNTIME=172800 CHECK_AFTER=86400" tests/sim.sh 1211 100   # data2: pre-2.4 dates = full scrub
 SIM_SCRIPT=/path/to/old/orcd-scrub.sh tests/sim.sh 1800 130  # compare with another version
 tests/tunables.sh [-v]   # ZFS parameters are set for a run and put back at every kind of end
+tests/rebase.sh          # rebase --from-full-scrub / --at, and init --reinit clearing the old window
 ```
 
 The simulator needs GNU `date`, `sed`, `find` and `flock`. On macOS, install them with

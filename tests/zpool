@@ -16,13 +16,17 @@ pool=a[-1] if len(a)>1 and not a[-1].startswith('-') else 'data1'
 ST=os.environ['MOCK_ZPOOL_STATE'] + ('' if pool=='data1' else '.'+pool)
 s=json.load(open(ST)) if os.path.exists(ST) else {'state':'finished','end':int(dt.datetime(2026,9,1,6).timestamp()),'errors':0,'log':[]}
 def save(): json.dump(s,open(ST,'w'))
+# pool history as `zpool history -i` shows it: internal events + commands
+def txg(e): return max(1,int((e-CREATED)/60))
+def hist(kind,text,t=None): s.setdefault('hist',[]).append([now if t is None else t,kind,text])
 def prog():
     if s['state']=='scrubbing': return s['acc']+(now-s['since'])
     return s.get('acc',0)
 def ts(e): return time.strftime('%a %b %d %H:%M:%S %Y', time.localtime(e))
 def tick():
     if s['state']=='scrubbing' and prog()>=s['need']:
-        s['state']='finished'; s['end']=s['since']+(s['need']-s['acc']); save()
+        s['state']='finished'; s['end']=s['since']+(s['need']-s['acc'])
+        hist('i',f"scan done errors={s.get('errors',0)}",s['end']); save()
 if a[0]=='list':
     if len(a)>1 and not a[-1].startswith('-') and a[-1] not in ('name',):
         sys.exit(0 if a[-1] in POOLS else 1)
@@ -33,16 +37,33 @@ if a[0]=='scrub':
     if a and a[-1] not in POOLS: print(f"cannot open '{a[-1]}': no such pool",file=sys.stderr); sys.exit(1)
     if not a: print("usage:\n\tscrub [-w] [-t] [-C | [-S date] [-E date]] <pool>",file=sys.stderr); sys.exit(2)
     tick()
-    if a[0]=='-s': s['state']='canceled'; s['end']=now; s['log'].append(('stop',now)); save(); sys.exit(0)
-    if a[0]=='-p': s['acc']=prog(); s['state']='paused'; s['log'].append(('pause',now)); save(); sys.exit(0)
+    cmd='zpool scrub '+' '.join(a)
+    if a[0]=='-s':
+        if s['state'] in ('scrubbing','paused'): hist('i','scan cancelled errors=0')
+        s['state']='canceled'; s['end']=now; s['log'].append(('stop',now)); hist('c',cmd); save(); sys.exit(0)
+    if a[0]=='-p': s['acc']=prog(); s['state']='paused'; s['log'].append(('pause',now)); hist('c',cmd); save(); sys.exit(0)
     if a[0]=='-S':
         S=dt.datetime.strptime(a[1],'%Y-%m-%d %H:%M').timestamp(); E=dt.datetime.strptime(a[3],'%Y-%m-%d %H:%M').timestamp()
-        if FEAT and S < FEAT: S=CREATED
+        mintxg=txg(S)
+        if FEAT and S < FEAT: S=CREATED; mintxg=0
         if FEAT and E < FEAT: E=FEAT
         s.update(state='scrubbing',since=now,acc=0,need=int((E-S)/86400*RATE),start=now,errors=0)
+        hist('i',f"scan setup func=1 mintxg={mintxg} maxtxg={txg(E)}"); hist('c',cmd)
         s['log'].append(('start',now,a[1],a[3])); save(); sys.exit(0)
-    if s['state']=='paused': s.update(state='scrubbing',since=now); s['log'].append(('resume',now)); save(); sys.exit(0)
-    sys.exit(1)
+    if s['state']=='paused': s.update(state='scrubbing',since=now); s['log'].append(('resume',now)); hist('c',cmd); save(); sys.exit(0)
+    if s['state']=='scrubbing': print(f"cannot scrub {pool}: currently scrubbing",file=sys.stderr); sys.exit(1)
+    # plain `zpool scrub POOL`: full scrub of everything written since pool creation
+    s.update(state='scrubbing',since=now,acc=0,need=int((now-CREATED)/86400*RATE),start=now,errors=int(os.environ.get('MOCK_FULL_ERRORS','0')))
+    hist('i',f"scan setup func=1 mintxg=0 maxtxg={txg(now)}"); hist('c',cmd)
+    s['log'].append(('full',now)); save(); sys.exit(0)
+if a[0]=='history':
+    tick(); internal='-i' in a and not os.environ.get('MOCK_HISTORY_NO_INTERNAL')
+    print(f"History for '{pool}':")
+    for t,k,text in sorted(s.get('hist',[]),key=lambda h:h[0]):
+        if k=='i' and not internal: continue
+        stamp=time.strftime('%Y-%m-%d.%H:%M:%S',time.localtime(t))
+        print(f"{stamp} [txg:{txg(t)}] {text}" if k=='i' else f"{stamp} {text}")
+    sys.exit(0)
 if a[0]=='status':
     tick()
     print(f"  pool: {pool}\n state: ONLINE")
